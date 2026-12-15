@@ -52,11 +52,51 @@ export const api = {
       body: JSON.stringify({ password }),
     }),
 
-  disconnectUserbot: (clearSession = false) =>
+  pingHealth: () =>
+    request<{ ok: boolean; userbotStatus: string; botStatus: string }>('/api/health'),
+
+  connectUserbotSession: (payload: { apiId: number; apiHash: string; sessionString: string }) =>
+    request<{ ok: boolean; state: PublicAppState }>('/api/userbot/connect-session', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  exportUserbotSecrets: () =>
+    request<{
+      TELEGRAM_API_ID: string;
+      TELEGRAM_API_HASH: string;
+      TELEGRAM_SESSION: string;
+      TELEGRAM_BOT_TOKEN: string;
+    }>('/api/userbot/export-secrets', {
+      method: 'POST',
+    }),
+
+  disconnectUserbot: (clearSession = false, revokeRemote = false) =>
     request<{ ok: boolean; state: PublicAppState }>('/api/userbot/disconnect', {
       method: 'POST',
-      body: JSON.stringify({ clearSession }),
+      body: JSON.stringify({ clearSession, revokeRemote }),
     }),
+
+  getUserbotSessions: () =>
+    request<{ sessions: import('./types').TelegramSessionInfo[] }>('/api/userbot/sessions'),
+
+  terminateUserbotSession: (hash: string) =>
+    request<{ ok: boolean; sessions: import('./types').TelegramSessionInfo[] }>(
+      '/api/userbot/sessions/terminate',
+      {
+        method: 'POST',
+        body: JSON.stringify({ hash }),
+      },
+    ),
+
+  terminateOtherUserbotSessions: () =>
+    request<{ ok: boolean; sessions: import('./types').TelegramSessionInfo[] }>(
+      '/api/userbot/sessions/terminate',
+      {
+        method: 'POST',
+        body: JSON.stringify({ allOthers: true }),
+      },
+    ),
 
   getUserbotDialogs: () => request<{ dialogs: TelegramDialogSummary[] }>('/api/userbot/dialogs'),
 

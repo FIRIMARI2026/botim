@@ -1,16 +1,18 @@
 import telegramPkg from 'telegram';
 import eventsPkg from 'telegram/events/index.js';
 import passwordPkg from 'telegram/Password.js';
+import helpersPkg from 'telegram/Helpers.js';
 import type { Api as ApiType, TelegramClient as TelegramClientType } from 'telegram';
 import type { NewMessageEvent } from 'telegram/events/index.js';
 import { store } from './store.ts';
 import { generatePersonaReply, analyzeGroupMessageForModeration, type ChatTurn } from './gemini.ts';
-import type { TelegramDialogSummary } from './types.ts';
+import type { TelegramDialogSummary, TelegramSessionInfo } from './types.ts';
 
 const { TelegramClient, Api, sessions } = telegramPkg;
 const { StringSession } = sessions;
 const { NewMessage } = eventsPkg;
 const { computeCheck } = passwordPkg;
+const { returnBigInt } = helpersPkg;
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -34,31 +36,116 @@ function extractErrorCode(err: unknown): string {
   return e.errorMessage || e.message || String(err);
 }
 
+const CLIENT_PARAMS = {
+  connectionRetries: 50,
+  reconnectRetries: 100,
+  retryDelay: 2500,
+  autoReconnect: true,
+  floodSleepThreshold: 60,
+  deviceModel: 'TeleTwin AI Server',
+  systemVersion: 'Linux',
+  appVersion: '2.0.0',
+};
+
 class TelegramUserbotService {
   private client: TelegramClientType | null = null;
   private selfId: string | null = null;
   private selfUsername: string | null = null;
   private chatLocks = new Set<string>();
+  private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private isReconnecting = false;
+  private manualDisconnect = false;
 
   async initFromStore() {
     const { apiId, apiHash, sessionString } = store.getSecrets();
     if (apiId && apiHash && sessionString) {
+      this.manualDisconnect = false;
+      this.ensureWatchdog();
       await this.connectWithSavedSession(apiId, apiHash, sessionString).catch((err) => {
         console.error('Auto-connect Telegram Userbot failed:', err);
       });
     }
   }
 
+  private ensureWatchdog() {
+    if (this.watchdogTimer) return;
+    this.watchdogTimer = setInterval(() => {
+      void this.runHealthCheck();
+    }, 25_000);
+  }
+
+  private clearWatchdog() {
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+  }
+
+  private async runHealthCheck() {
+    if (this.manualDisconnect || this.isReconnecting) return;
+    const status = store.getPublicState().userbotStatus;
+    if (status === 'awaiting_code' || status === 'awaiting_password') return;
+
+    const { apiId, apiHash, sessionString } = store.getSecrets();
+    if (!apiId || !apiHash || !sessionString) return;
+
+    if (!this.client || !this.client.connected) {
+      console.log('Userbot connection lost — attempting auto-reconnect...');
+      await this.connectWithSavedSession(apiId, apiHash, sessionString);
+      return;
+    }
+
+    try {
+      await Promise.race([
+        this.client.getMe(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('PING_TIMEOUT')), 8000)),
+      ]);
+    } catch (err) {
+      const codeStr = extractErrorCode(err);
+      if (
+        codeStr.includes('AUTH_KEY_UNREGISTERED') ||
+        codeStr.includes('SESSION_REVOKED') ||
+        codeStr.includes('USER_DEACTIVATED')
+      ) {
+        this.manualDisconnect = true;
+        this.clearWatchdog();
+        await this.teardownClient();
+        store.setUserbotStatus(
+          'error',
+          "Telegram sessiyasi boshqa qurilmadan bekor qilindi. Qaytadan kiring.",
+        );
+        return;
+      }
+      console.log('Userbot ping failed — reconnecting...', codeStr);
+      await this.connectWithSavedSession(apiId, apiHash, sessionString);
+    }
+  }
+
+  private async teardownClient() {
+    if (this.client) {
+      try {
+        await this.client.disconnect();
+      } catch {
+        // ignore disconnect errors
+      }
+      this.client = null;
+    }
+    this.selfId = null;
+    this.selfUsername = null;
+  }
+
   private async connectWithSavedSession(apiId: number, apiHash: string, sessionString: string) {
+    if (this.isReconnecting) return;
+    this.isReconnecting = true;
     store.setUserbotStatus('connecting');
     try {
-      await this.disconnect(false);
-      const client = new TelegramClient(new StringSession(sessionString), apiId, apiHash, {
-        connectionRetries: 5,
-      });
+      await this.teardownClient();
+      const client = new TelegramClient(new StringSession(sessionString), apiId, apiHash, CLIENT_PARAMS);
       await client.connect();
       const authorized = await client.checkAuthorization();
       if (!authorized) {
+        this.manualDisconnect = true;
+        this.clearWatchdog();
         store.setUserbotStatus('disconnected', 'Sessiya muddati tugagan. Qaytadan kiring.');
         return;
       }
@@ -66,6 +153,53 @@ class TelegramUserbotService {
     } catch (err) {
       const msg = this.formatTelegramError(err);
       store.setUserbotStatus('error', msg);
+    } finally {
+      this.isReconnecting = false;
+    }
+  }
+
+  async connectWithSessionString(params: {
+    apiId: number;
+    apiHash: string;
+    sessionString: string;
+  }) {
+    const { apiId, apiHash, sessionString } = params;
+    if (!Number.isInteger(apiId) || apiId <= 0 || apiId > 2147483647) {
+      throw new Error(
+        "API ID noto'g'ri: 1 dan 2147483647 gacha bo'lgan butun son bo'lishi shart.",
+      );
+    }
+    if (!apiHash.trim() || apiHash.trim().length < 16) {
+      throw new Error("API Hash noto'g'ri yoki to'liq kiritilmagan.");
+    }
+    if (!sessionString.trim() || sessionString.trim().length < 20) {
+      throw new Error("Session String noto'g'ri yoki bo'sh.");
+    }
+
+    this.manualDisconnect = false;
+    await this.teardownClient();
+    store.clearPendingAuth();
+    store.setApiCredentials(apiId, apiHash.trim(), store.getSecrets().phoneNumber || '');
+    store.setUserbotStatus('connecting');
+
+    try {
+      const client = new TelegramClient(
+        new StringSession(sessionString.trim()),
+        apiId,
+        apiHash.trim(),
+        CLIENT_PARAMS,
+      );
+      await client.connect();
+      const authorized = await client.checkAuthorization();
+      if (!authorized) {
+        throw new Error('Kiritilgan Session String yaroqsiz yoki muddati tugagan.');
+      }
+      await this.finalizeClient(client);
+      return store.getPublicState();
+    } catch (err) {
+      const msg = this.formatTelegramError(err);
+      store.setUserbotStatus('error', msg);
+      throw new Error(msg);
     }
   }
 
@@ -88,6 +222,9 @@ class TelegramUserbotService {
     }
     if (raw.includes('PASSWORD_HASH_INVALID')) {
       return "Ikki bosqichli himoya (2FA) paroli noto'g'ri. Qayta tekshirib kiriting.";
+    }
+    if (raw.includes('FRESH_RESET_AUTHORISATION_FORBIDDEN')) {
+      return "Telegram xavfsizlik qoidasi: yangi kirilgan sessiyadan 24 soat o'tmasdan eski qurilmalarni chiqarib bo'lmaydi. Hozircha eski «Tokyo, Japan» sessiyalarini Telegram ilovangizda (Sozlamalar > Qurilmalar) yoping — 24 soatdan keyin bu paneldan ham chiqarib yubora olasiz.";
     }
     if (raw.includes('FLOOD_WAIT')) {
       return "Telegram vaqtinchalik cheklov qo'ydi (juda ko'p urinish). Biroz kutib qayta urining.";
@@ -113,7 +250,7 @@ class TelegramUserbotService {
       new StringSession(pending.tempSession),
       secrets.apiId,
       secrets.apiHash,
-      { connectionRetries: 5 },
+      CLIENT_PARAMS,
     );
     await client.connect();
     this.client = client;
@@ -140,15 +277,15 @@ class TelegramUserbotService {
       throw new Error(msg);
     }
 
-    await this.disconnect(false);
+    this.manualDisconnect = false;
+    this.clearWatchdog();
+    await this.teardownClient();
     store.clearPendingAuth();
     store.setApiCredentials(apiId, apiHash.trim(), phoneNumber.trim());
     store.setUserbotStatus('connecting');
 
     try {
-      const client = new TelegramClient(new StringSession(''), apiId, apiHash.trim(), {
-        connectionRetries: 5,
-      });
+      const client = new TelegramClient(new StringSession(''), apiId, apiHash.trim(), CLIENT_PARAMS);
       await client.connect();
 
       const { phoneCodeHash } = await client.sendCode(
@@ -261,6 +398,7 @@ class TelegramUserbotService {
 
   private async finalizeClient(client: TelegramClientType) {
     this.client = client;
+    this.manualDisconnect = false;
     const me = (await client.getMe()) as ApiType.User;
     this.selfId = String(me.id);
     this.selfUsername = me.username ? me.username.toLowerCase() : null;
@@ -279,24 +417,77 @@ class TelegramUserbotService {
     }, new NewMessage({ incoming: true }));
 
     store.setUserbotStatus('connected');
+    this.ensureWatchdog();
   }
 
-  async disconnect(clearSession = false) {
-    if (this.client) {
+  async disconnect(clearSession = false, revokeRemote = false) {
+    this.manualDisconnect = true;
+    this.clearWatchdog();
+    if (revokeRemote && this.client && this.client.connected) {
       try {
-        await this.client.disconnect();
+        await this.client.invoke(new Api.auth.LogOut());
       } catch {
-        // ignore disconnect errors
+        // Ignore if session was already invalidated remotely
       }
-      this.client = null;
     }
-    this.selfId = null;
-    this.selfUsername = null;
+    await this.teardownClient();
     if (clearSession) {
       store.clearUserbotSession();
     } else {
       store.clearPendingAuth();
       store.setUserbotStatus('disconnected');
+    }
+  }
+
+  async getAuthorizations(): Promise<TelegramSessionInfo[]> {
+    if (!this.client || store.getPublicState().userbotStatus !== 'connected') {
+      throw new Error('Shaxsiy Telegram akkauntingiz ulanmagan.');
+    }
+    const res = await this.client.invoke(new Api.account.GetAuthorizations());
+    const list = Array.isArray(res.authorizations) ? res.authorizations : [];
+    return list.map((a) => ({
+      hash: String(a.hash),
+      current: Boolean(a.current),
+      officialApp: Boolean(a.officialApp),
+      deviceModel: a.deviceModel || 'Nomaʼlum qurilma',
+      platform: a.platform || '',
+      systemVersion: a.systemVersion || '',
+      appName: a.appName || 'Telegram',
+      appVersion: a.appVersion || '',
+      dateCreated: a.dateCreated ? new Date(a.dateCreated * 1000).toISOString() : '',
+      dateActive: a.dateActive ? new Date(a.dateActive * 1000).toISOString() : '',
+      ip: a.ip || '',
+      country: a.country || '',
+      region: a.region || '',
+    }));
+  }
+
+  async terminateAuthorization(hash: string): Promise<void> {
+    if (!this.client || store.getPublicState().userbotStatus !== 'connected') {
+      throw new Error('Shaxsiy Telegram akkauntingiz ulanmagan.');
+    }
+    if (!/^-?\d+$/.test(hash.trim())) {
+      throw new Error('Sessiya identifikatori noto‘g‘ri.');
+    }
+    try {
+      await this.client.invoke(
+        new Api.account.ResetAuthorization({
+          hash: returnBigInt(hash.trim()),
+        }),
+      );
+    } catch (err) {
+      throw new Error(this.formatTelegramError(err));
+    }
+  }
+
+  async terminateOtherAuthorizations(): Promise<void> {
+    if (!this.client || store.getPublicState().userbotStatus !== 'connected') {
+      throw new Error('Shaxsiy Telegram akkauntingiz ulanmagan.');
+    }
+    try {
+      await this.client.invoke(new Api.auth.ResetAuthorizations());
+    } catch (err) {
+      throw new Error(this.formatTelegramError(err));
     }
   }
 

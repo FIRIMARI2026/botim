@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Bot,
@@ -15,7 +15,15 @@ import { PersonalAccountPanel } from './components/PersonalAccountPanel';
 import { PersonaTwinPanel } from './components/PersonaTwinPanel';
 import { GroupManagementPanel } from './components/GroupManagementPanel';
 import { LogsPanel } from './components/LogsPanel';
-import type { LogEntry, PublicAppState } from './types';
+import type {
+  GroupModerationConfig,
+  LogEntry,
+  PersonaConfig,
+  PublicAppState,
+  UserbotSettings,
+} from './types';
+
+const CONFIG_BACKUP_KEY = 'teletwin_config_backup_v1';
 
 const NAV_ITEMS: { id: NavTab; label: string; icon: typeof LayoutDashboard }[] = [
   { id: 'overview', label: 'Boshqaruv paneli', icon: LayoutDashboard },
@@ -53,16 +61,73 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [state, setState] = useState<PublicAppState | null>(null);
   const [loadError, setLoadError] = useState('');
+  const restoredFromLocalRef = useRef(false);
+
+  const restoreConfigIfFreshServer = useCallback(async (serverState: PublicAppState) => {
+    if (restoredFromLocalRef.current) return;
+    restoredFromLocalRef.current = true;
+
+    const looksFresh =
+      serverState.logs.length === 0 &&
+      serverState.userbotStatus === 'disconnected' &&
+      serverState.persona.displayName === 'Akkaunt Egasi';
+
+    if (!looksFresh) return;
+
+    try {
+      const raw = localStorage.getItem(CONFIG_BACKUP_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw) as {
+        persona?: PersonaConfig;
+        userbotSettings?: UserbotSettings;
+        groupModeration?: GroupModerationConfig;
+      };
+      const tasks: Promise<unknown>[] = [];
+      if (saved.persona) tasks.push(api.updatePersona(saved.persona));
+      if (saved.userbotSettings) tasks.push(api.updateUserbotSettings(saved.userbotSettings));
+      if (saved.groupModeration) tasks.push(api.updateGroupModeration(saved.groupModeration));
+      if (tasks.length > 0) {
+        await Promise.all(tasks);
+        const updated = await api.getState();
+        setState(updated);
+      }
+    } catch {
+      // ignore invalid local backup
+    }
+  }, []);
 
   const refreshState = useCallback(async () => {
     try {
       const next = await api.getState();
       setState(next);
       setLoadError('');
+      void restoreConfigIfFreshServer(next);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Server bilan bog‘lanib bo‘lmadi');
     }
-  }, []);
+  }, [restoreConfigIfFreshServer]);
+
+  useEffect(() => {
+    if (!state) return;
+    const isFreshDefault =
+      state.logs.length === 0 &&
+      state.userbotStatus === 'disconnected' &&
+      state.persona.displayName === 'Akkaunt Egasi';
+    if (isFreshDefault && !restoredFromLocalRef.current) return;
+
+    try {
+      localStorage.setItem(
+        CONFIG_BACKUP_KEY,
+        JSON.stringify({
+          persona: state.persona,
+          userbotSettings: state.userbotSettings,
+          groupModeration: state.groupModeration,
+        }),
+      );
+    } catch {
+      // ignore storage quota error
+    }
+  }, [state]);
 
   useEffect(() => {
     void refreshState();
@@ -89,7 +154,12 @@ export default function App() {
       }
     };
 
+    const heartbeat = setInterval(() => {
+      void api.pingHealth().catch(() => {});
+    }, 45_000);
+
     return () => {
+      clearInterval(heartbeat);
       evtSource.close();
     };
   }, [refreshState]);

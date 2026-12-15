@@ -337,26 +337,36 @@ async function generateWithResilience(params: {
     }
   }
 
-  // 2. Prioritize fast gemini-3.5-flash-lite (~1-2s), fallback to gemini-4-hydrogen
+  // 2. Prioritize fast gemini-3.5-flash-lite (~1-2s) with brief retry on 503/abort, fallback to gemini-4-hydrogen
   const candidateModels: Array<{
     model: string;
     thinkingLevel: ThinkingLevel;
     timeoutMs: number;
+    pauseBeforeMs?: number;
   }> = [
     {
       model: 'gemini-3.5-flash-lite',
       thinkingLevel: ThinkingLevel.MINIMAL,
-      timeoutMs: 12000,
+      timeoutMs: 15000,
+    },
+    {
+      model: 'gemini-3.5-flash-lite',
+      thinkingLevel: ThinkingLevel.MINIMAL,
+      timeoutMs: 15000,
+      pauseBeforeMs: 600,
     },
     {
       model: 'gemini-4-hydrogen',
       thinkingLevel: ThinkingLevel.LOW,
-      timeoutMs: 12000,
+      timeoutMs: 15000,
     },
   ];
 
   let lastError: unknown;
   for (const candidate of candidateModels) {
+    if (candidate.pauseBeforeMs) {
+      await new Promise((resolve) => setTimeout(resolve, candidate.pauseBeforeMs));
+    }
     try {
       const response = await ai.models.generateContent({
         model: candidate.model,

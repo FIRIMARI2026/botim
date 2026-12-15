@@ -54,6 +54,15 @@ async function bootstrap() {
     res.json(store.getPublicState());
   });
 
+  app.get('/api/health', (_req, res) => {
+    const pub = store.getPublicState();
+    res.json({
+      ok: true,
+      userbotStatus: pub.userbotStatus,
+      botStatus: pub.botStatus,
+    });
+  });
+
   // Persona configuration
   app.put('/api/persona', (req, res) => {
     const body = req.body ?? {};
@@ -140,10 +149,66 @@ async function bootstrap() {
     }
   });
 
+  app.post('/api/userbot/connect-session', async (req, res) => {
+    try {
+      const apiId = Number(req.body?.apiId);
+      const apiHash = String(req.body?.apiHash ?? '');
+      const sessionString = String(req.body?.sessionString ?? '');
+      const state = await telegramUserbot.connectWithSessionString({ apiId, apiHash, sessionString });
+      res.json({ ok: true, state });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Sessiya ulanmadi.' });
+    }
+  });
+
+  app.post('/api/userbot/export-secrets', (_req, res) => {
+    const pub = store.getPublicState();
+    const secrets = store.getSecrets();
+    if (pub.userbotStatus !== 'connected' || !secrets.apiId || !secrets.apiHash || !secrets.sessionString) {
+      return res.status(400).json({ error: 'Avval shaxsiy Telegram akkauntingizni ulang.' });
+    }
+    res.json({
+      TELEGRAM_API_ID: String(secrets.apiId),
+      TELEGRAM_API_HASH: secrets.apiHash,
+      TELEGRAM_SESSION: secrets.sessionString,
+      TELEGRAM_BOT_TOKEN: secrets.botToken || '',
+    });
+  });
+
   app.post('/api/userbot/disconnect', async (req, res) => {
     const clearSession = Boolean(req.body?.clearSession);
-    await telegramUserbot.disconnect(clearSession);
+    const revokeRemote = Boolean(req.body?.revokeRemote);
+    await telegramUserbot.disconnect(clearSession, revokeRemote);
     res.json({ ok: true, state: store.getPublicState() });
+  });
+
+  app.get('/api/userbot/sessions', async (_req, res) => {
+    try {
+      const sessions = await telegramUserbot.getAuthorizations();
+      res.json({ sessions });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Sessiyalar yuklanmadi.' });
+    }
+  });
+
+  app.post('/api/userbot/sessions/terminate', async (req, res) => {
+    try {
+      const allOthers = Boolean(req.body?.allOthers);
+      const hash = typeof req.body?.hash === 'string' ? req.body.hash.trim() : '';
+      if (allOthers) {
+        await telegramUserbot.terminateOtherAuthorizations();
+      } else if (hash) {
+        await telegramUserbot.terminateAuthorization(hash);
+      } else {
+        return res.status(400).json({ error: 'Sessiya tanlanmagan.' });
+      }
+      const sessions = await telegramUserbot.getAuthorizations().catch(() => []);
+      res.json({ ok: true, sessions });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Sessiyani chiqarib yuborib bo‘lmadi.',
+      });
+    }
   });
 
   app.get('/api/userbot/dialogs', async (_req, res) => {

@@ -25,14 +25,29 @@ class TelegramBotService {
   private bot: Bot | null = null;
   private floodTracker = new Map<string, number[]>();
   private isStarting = false;
+  private manualStop = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   async initFromStore() {
     const { botToken } = store.getSecrets();
     if (botToken) {
+      this.manualStop = false;
       await this.start(botToken).catch((err) => {
         console.error('Auto-start Telegram Bot failed:', err);
       });
     }
+  }
+
+  private scheduleReconnect(token: string) {
+    if (this.manualStop || this.reconnectTimer) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.manualStop) {
+        void this.start(token).catch((err) => {
+          console.error('Bot auto-reconnect failed:', err);
+        });
+      }
+    }, 10_000);
   }
 
   async start(token: string) {
@@ -44,11 +59,17 @@ class TelegramBotService {
       throw new Error('Bot hozir ulanmoqda, iltimos kuting.');
     }
 
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+
+    this.manualStop = false;
     this.isStarting = true;
     store.setBotStatus('connecting');
 
     try {
-      await this.stop(false);
+      await this.teardownBot();
 
       const bot = new Bot(cleanToken);
       const me = await bot.api.getMe();
@@ -68,13 +89,21 @@ class TelegramBotService {
       });
       store.setBotStatus('connected');
 
-      // Start long polling in background
-      void bot.start({
-        drop_pending_updates: false,
-        onStart: () => {
-          store.setBotStatus('connected');
-        },
-      });
+      // Start long polling in background with automatic recovery
+      void bot
+        .start({
+          drop_pending_updates: false,
+          onStart: () => {
+            store.setBotStatus('connected');
+          },
+        })
+        .catch((err) => {
+          console.error('Telegram Bot polling stopped unexpectedly:', err);
+          if (!this.manualStop) {
+            store.setBotStatus('error', 'Bot aloqasi uzildi, qayta ulanmoqda...');
+            this.scheduleReconnect(cleanToken);
+          }
+        });
 
       return {
         id: String(me.id),
@@ -90,7 +119,7 @@ class TelegramBotService {
     }
   }
 
-  async stop(clearCredentials = false) {
+  private async teardownBot() {
     if (this.bot) {
       try {
         await this.bot.stop();
@@ -99,6 +128,15 @@ class TelegramBotService {
       }
       this.bot = null;
     }
+  }
+
+  async stop(clearCredentials = false) {
+    this.manualStop = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    await this.teardownBot();
     if (clearCredentials) {
       store.clearBotCredentials();
     } else {
@@ -270,6 +308,9 @@ class TelegramBotService {
             sources: sources.length > 0 ? sources : undefined,
           });
         } catch (err) {
+          await ctx
+            .reply("Hozir biroz bandroq edim, bir daqiqadan keyin qayta yozing.")
+            .catch(() => {});
           store.addLog({
             source: 'bot',
             chatId,

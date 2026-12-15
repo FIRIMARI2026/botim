@@ -110,6 +110,22 @@ export interface TelegramDialogSummary {
   lastMessageDate?: string;
 }
 
+export interface TelegramSessionInfo {
+  hash: string;
+  current: boolean;
+  officialApp: boolean;
+  deviceModel: string;
+  platform: string;
+  systemVersion: string;
+  appName: string;
+  appVersion: string;
+  dateCreated: string;
+  dateActive: string;
+  ip: string;
+  country: string;
+  region: string;
+}
+
 export type UserbotConnectionStatus =
   | 'disconnected'
   | 'connecting'
