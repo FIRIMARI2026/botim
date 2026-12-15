@@ -1,0 +1,798 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Check,
+  KeyRound,
+  LogOut,
+  RefreshCw,
+  Send,
+  ShieldAlert,
+  Smartphone,
+  UserCheck,
+} from 'lucide-react';
+import { api } from '../api';
+import type { PublicAppState, TelegramDialogSummary, UserbotReplyMode, UserbotSettings } from '../types';
+
+interface PersonalAccountPanelProps {
+  state: PublicAppState;
+  onRefreshState: () => Promise<void>;
+}
+
+const REPLY_MODES: { value: UserbotReplyMode; label: string; desc: string }[] = [
+  {
+    value: 'all-private',
+    label: 'Barcha shaxsiy chatlar',
+    desc: 'Qora ro‘yxatdagilardan tashqari barcha shaxsiy yozishmalarga avtomatik javob beradi.',
+  },
+  {
+    value: 'whitelist-only',
+    label: 'Faqat ruxsat etilganlar',
+    desc: 'Faqat pastdagi Oq ro‘yxatga qo‘shilgan chatlar bilan muloqot qiladi.',
+  },
+  {
+    value: 'mentions-and-private',
+    label: 'Shaxsiy + guruhdagi murojaatlar',
+    desc: 'Shaxsiy chatlarda va guruhlarda sizni @belgilashganda javob beradi.',
+  },
+];
+
+export const PersonalAccountPanel: React.FC<PersonalAccountPanelProps> = ({
+  state,
+  onRefreshState,
+}) => {
+  const [apiId, setApiId] = useState('');
+  const [apiHash, setApiHash] = useState('');
+  const [phoneNumber, setPhoneNumber] = useState('+998');
+  const [code, setCode] = useState('');
+  const [password, setPassword] = useState('');
+
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [authNotice, setAuthNotice] = useState('');
+
+  const [settings, setSettings] = useState<UserbotSettings>(state.userbotSettings);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [settingsSaved, setSettingsSaved] = useState(false);
+
+  const [whitelistInput, setWhitelistInput] = useState('');
+  const [blacklistInput, setBlacklistInput] = useState('');
+
+  const [dialogs, setDialogs] = useState<TelegramDialogSummary[]>([]);
+  const [dialogsLoading, setDialogsLoading] = useState(false);
+  const [quickChatId, setQuickChatId] = useState('');
+  const [quickMessage, setQuickMessage] = useState('');
+  const [sendingQuick, setSendingQuick] = useState(false);
+
+  useEffect(() => {
+    setSettings(state.userbotSettings);
+  }, [state.userbotSettings]);
+
+  const loadDialogs = async () => {
+    if (state.userbotStatus !== 'connected') return;
+    setDialogsLoading(true);
+    try {
+      const res = await api.getUserbotDialogs();
+      setDialogs(res.dialogs);
+    } catch {
+      // ignore if disconnected
+    } finally {
+      setDialogsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (state.userbotStatus === 'connected') {
+      void loadDialogs();
+    } else {
+      setDialogs([]);
+    }
+  }, [state.userbotStatus]);
+
+  const handleStartLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError('');
+    setAuthNotice('');
+
+    const parsedId = Number(apiId.trim());
+    if (!Number.isInteger(parsedId) || parsedId <= 0 || parsedId > 2147483647) {
+      setAuthError(
+        "API ID noto'g'ri: my.telegram.org saytidagi 'App api_id' 1 dan 2147483647 gacha bo'lgan 7–9 xonali son bo'lishi kerak. Kiritilgan raqamni tekshiring.",
+      );
+      return;
+    }
+
+    setAuthLoading(true);
+    try {
+      await api.startUserbotLogin({
+        apiId: parsedId,
+        apiHash: apiHash.trim(),
+        phoneNumber: phoneNumber.trim(),
+      });
+      setAuthNotice('Telegram ilovangizga yoki SMS orqali tasdiqlash kodi yuborildi.');
+      await onRefreshState();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Kirishda xatolik yuz berdi');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleVerifyCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError('');
+    setAuthLoading(true);
+    try {
+      await api.verifyUserbotCode(code.trim());
+      setCode('');
+      await onRefreshState();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Kod noto‘g‘ri');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleVerifyPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError('');
+    setAuthLoading(true);
+    try {
+      await api.verifyUserbotPassword(password);
+      setPassword('');
+      await onRefreshState();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : '2FA parol noto‘g‘ri');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleDisconnect = async (clearSession: boolean) => {
+    setAuthLoading(true);
+    try {
+      await api.disconnectUserbot(clearSession);
+      await onRefreshState();
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSaveSettings = async (nextSettings?: UserbotSettings) => {
+    const payload = nextSettings ?? settings;
+    setSavingSettings(true);
+    setSettingsSaved(false);
+    try {
+      await api.updateUserbotSettings(payload);
+      setSettingsSaved(true);
+      setTimeout(() => setSettingsSaved(false), 2000);
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const addWhitelist = (value: string) => {
+    const clean = value.trim();
+    if (!clean || settings.whitelistedChats.includes(clean)) return;
+    const next = { ...settings, whitelistedChats: [...settings.whitelistedChats, clean] };
+    setSettings(next);
+    setWhitelistInput('');
+    void handleSaveSettings(next);
+  };
+
+  const removeWhitelist = (value: string) => {
+    const next = {
+      ...settings,
+      whitelistedChats: settings.whitelistedChats.filter((x) => x !== value),
+    };
+    setSettings(next);
+    void handleSaveSettings(next);
+  };
+
+  const addBlacklist = (value: string) => {
+    const clean = value.trim();
+    if (!clean || settings.blacklistedChats.includes(clean)) return;
+    const next = { ...settings, blacklistedChats: [...settings.blacklistedChats, clean] };
+    setSettings(next);
+    setBlacklistInput('');
+    void handleSaveSettings(next);
+  };
+
+  const removeBlacklist = (value: string) => {
+    const next = {
+      ...settings,
+      blacklistedChats: settings.blacklistedChats.filter((x) => x !== value),
+    };
+    setSettings(next);
+    void handleSaveSettings(next);
+  };
+
+  const handleQuickSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quickChatId || !quickMessage.trim()) return;
+    setSendingQuick(true);
+    try {
+      await api.sendUserbotMessage(quickChatId, quickMessage.trim());
+      setQuickMessage('');
+      setAuthNotice('Xabar shaxsiy akkauntingizdan yuborildi.');
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Xabar yuborilmadi');
+    } finally {
+      setSendingQuick(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left: Telegram Account Auth & Connection (5 cols) */}
+        <section className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">Shaxsiy Telegram ulanishi</h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Akkauntingizni doimiy boshqarish uchun MTProto sessiyasini ulang
+              </p>
+            </div>
+            <span
+              className={`text-xs font-medium whitespace-nowrap ${
+                state.userbotStatus === 'connected'
+                  ? 'text-emerald-700'
+                  : state.userbotStatus === 'error'
+                    ? 'text-red-700'
+                    : state.userbotStatus === 'awaiting_code' ||
+                        state.userbotStatus === 'awaiting_password'
+                      ? 'text-amber-700'
+                      : 'text-slate-500'
+              }`}
+            >
+              {state.userbotStatus === 'connected'
+                ? 'Ulangan'
+                : state.userbotStatus === 'awaiting_code'
+                  ? 'Kod kutilmoqda'
+                  : state.userbotStatus === 'awaiting_password'
+                    ? '2FA parol'
+                    : state.userbotStatus === 'connecting'
+                      ? 'Ulanmoqda...'
+                      : state.userbotStatus === 'error'
+                        ? 'Xatolik'
+                        : 'Uzilgan'}
+            </span>
+          </div>
+
+          {(authError || state.userbotError) && (
+            <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800 flex items-start gap-2">
+              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{authError || state.userbotError}</span>
+            </div>
+          )}
+
+          {authNotice && (
+            <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-800">
+              {authNotice}
+            </div>
+          )}
+
+          {state.userbotStatus === 'connected' && state.userbotAccount ? (
+            <div className="space-y-4">
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
+                <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                  <UserCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+                  <span>
+                    {state.userbotAccount.firstName} {state.userbotAccount.lastName || ''}
+                  </span>
+                </div>
+                <div className="text-xs text-slate-600 font-mono tabular-nums">
+                  {state.userbotAccount.username ? `@${state.userbotAccount.username} · ` : ''}
+                  {state.userbotAccount.maskedPhone} · ID: {state.userbotAccount.id}
+                </div>
+                <p className="text-xs text-slate-500 pt-1">
+                  Sessiya serverda saqlangan. Akkaunt doimiy nazorat ostida.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => void handleDisconnect(false)}
+                  disabled={authLoading}
+                  className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 transition-colors whitespace-nowrap"
+                >
+                  Vaqtincha to‘xtatish
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDisconnect(true)}
+                  disabled={authLoading}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-red-700 bg-red-50 rounded-lg hover:bg-red-100 transition-colors whitespace-nowrap"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  Sessiyani o‘chirish
+                </button>
+              </div>
+            </div>
+          ) : state.userbotStatus === 'awaiting_code' ? (
+            <form onSubmit={handleVerifyCode} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Telegram tasdiqlash kodi
+                </label>
+                <div className="relative">
+                  <KeyRound className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                  <input
+                    type="text"
+                    value={code}
+                    onChange={(e) => setCode(e.target.value)}
+                    placeholder="12345"
+                    required
+                    className="w-full pl-9 pr-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                  />
+                </div>
+                <p className="text-xs text-slate-500 mt-1.5">
+                  Telegram ilovangizdagi rasmiy «Telegram» chatiga kelgan 5 xonali kodni kiriting.
+                </p>
+              </div>
+
+              <div className="flex items-center gap-3">
+                <button
+                  type="submit"
+                  disabled={authLoading}
+                  className="px-4 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 transition-colors whitespace-nowrap"
+                >
+                  {authLoading ? 'Tekshirilmoqda...' : 'Kodni tasdiqlash'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDisconnect(false)}
+                  className="px-3 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
+                >
+                  Bekor qilish
+                </button>
+              </div>
+            </form>
+          ) : state.userbotStatus === 'awaiting_password' ? (
+            <form onSubmit={handleVerifyPassword} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                  Ikki bosqichli himoya (2FA) paroli
+                </label>
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Bulutli parolingiz"
+                  required
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                />
+              </div>
+
+              <div className="flex items-center gap-3">
+                <button
+                  type="submit"
+                  disabled={authLoading}
+                  className="px-4 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 transition-colors whitespace-nowrap"
+                >
+                  {authLoading ? 'Kirilmoqda...' : 'Parol bilan kirish'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDisconnect(false)}
+                  className="px-3 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
+                >
+                  Bekor qilish
+                </button>
+              </div>
+            </form>
+          ) : (
+            <form onSubmit={handleStartLogin} className="space-y-4">
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 leading-relaxed">
+                API ID va API Hash ni olish uchun{' '}
+                <span className="font-mono text-slate-900">my.telegram.org</span> saytiga kirib,
+                «API development tools» bo‘limidan ilova yarating. Maʼlumotlar faqat serverda
+                saqlanadi.
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    API ID (App api_id)
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={apiId}
+                    onChange={(e) => setApiId(e.target.value.replace(/\D/g, ''))}
+                    placeholder="Masalan: 24918201"
+                    required
+                    className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                  />
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    Odatda 7–9 xonali son (2147483647 dan kichik)
+                  </p>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Telefon raqam
+                  </label>
+                  <div className="relative">
+                    <Smartphone className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                    <input
+                      type="tel"
+                      value={phoneNumber}
+                      onChange={(e) => setPhoneNumber(e.target.value)}
+                      placeholder="+998901234567"
+                      required
+                      className="w-full pl-9 pr-3 py-2 text-sm font-mono tabular-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">API Hash</label>
+                <input
+                  type="password"
+                  value={apiHash}
+                  onChange={(e) => setApiHash(e.target.value)}
+                  placeholder="32 belgili maxfiy hash"
+                  required
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={authLoading}
+                className="w-full px-4 py-2.5 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 transition-colors whitespace-nowrap"
+              >
+                {authLoading ? 'Kod yuborilmoqda...' : 'Tasdiqlash kodini yuborish'}
+              </button>
+            </form>
+          )}
+        </section>
+
+        {/* Right: Auto-reply Rules (7 cols) */}
+        <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-6">
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">
+                Doimiy boshqaruv va avto-javob qoidalari
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                AI qachon va kimlarga sizning nomingizdan javob berishini belgilang
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleSaveSettings()}
+              disabled={savingSettings}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              {settingsSaved ? <Check className="w-3.5 h-3.5" /> : null}
+              {settingsSaved ? 'Saqlandi' : savingSettings ? 'Saqlanmoqda...' : 'Saqlash'}
+            </button>
+          </div>
+
+          {/* Reply Mode */}
+          <div className="space-y-2.5">
+            <label className="block text-xs font-medium text-slate-700">Javob berish rejimi</label>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {REPLY_MODES.map((m) => {
+                const active = settings.replyMode === m.value;
+                return (
+                  <button
+                    key={m.value}
+                    type="button"
+                    onClick={() => setSettings({ ...settings, replyMode: m.value })}
+                    className={`p-3.5 text-left rounded-lg border transition-colors ${
+                      active
+                        ? 'border-blue-600 bg-blue-50/50'
+                        : 'border-slate-200 hover:border-slate-300 bg-white'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold text-slate-900">{m.label}</div>
+                    <p className="mt-1 text-xs text-slate-500 leading-relaxed">{m.desc}</p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Smart Human Safeguards */}
+          <div className="divide-y divide-slate-200 border-t border-b border-slate-200">
+            <label className="py-3.5 flex items-center justify-between gap-4 cursor-pointer">
+              <div>
+                <div className="text-sm font-medium text-slate-900">
+                  Faqat band/offline bo‘lsam javob berish
+                </div>
+                <div className="text-xs text-slate-500">
+                  Agar o‘zingiz oxirgi {settings.offlineMinutesThreshold} daqiqada yozgan bo‘lsangiz,
+                  AI aralashmaydi
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.offlineOnlyMode}
+                onChange={(e) => setSettings({ ...settings, offlineOnlyMode: e.target.checked })}
+                className="h-4 w-4 accent-blue-600 rounded"
+              />
+            </label>
+
+            <label className="py-3.5 flex items-center justify-between gap-4 cursor-pointer">
+              <div>
+                <div className="text-sm font-medium text-slate-900">
+                  Guruhlarda @mention yoki reply bo‘lganda javob berish
+                </div>
+                <div className="text-xs text-slate-500">
+                  Sizning ismingiz/username belgilanganda tabiiy javob qaytaradi
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.replyInGroupsWhenMentioned}
+                onChange={(e) =>
+                  setSettings({ ...settings, replyInGroupsWhenMentioned: e.target.checked })
+                }
+                className="h-4 w-4 accent-blue-600 rounded"
+              />
+            </label>
+
+            <label className="py-3.5 flex items-center justify-between gap-4 cursor-pointer">
+              <div>
+                <div className="text-sm font-medium text-slate-900">
+                  «Yozmoqda...» (typing) indikatorini ko‘rsatish
+                </div>
+                <div className="text-xs text-slate-500">
+                  Javob yuborishdan oldin xuddi odam yozayotgandek belgi ko‘rsatadi
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.showTypingIndicator}
+                onChange={(e) =>
+                  setSettings({ ...settings, showTypingIndicator: e.target.checked })
+                }
+                className="h-4 w-4 accent-blue-600 rounded"
+              />
+            </label>
+
+            <label className="py-3.5 flex items-center justify-between gap-4 cursor-pointer">
+              <div>
+                <div className="text-sm font-medium text-slate-900">
+                  Xabarlarni o‘qilgan deb belgilash
+                </div>
+                <div className="text-xs text-slate-500">
+                  Javob berilgan chatdagi o‘qilmagan xabarlarni avtomatik o‘qiydi
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.markAsRead}
+                onChange={(e) => setSettings({ ...settings, markAsRead: e.target.checked })}
+                className="h-4 w-4 accent-blue-600 rounded"
+              />
+            </label>
+          </div>
+
+          {/* Whitelist & Blacklist */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                Oq ro‘yxat (Whitelist @username yoki ID)
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={whitelistInput}
+                  onChange={(e) => setWhitelistInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      addWhitelist(whitelistInput);
+                    }
+                  }}
+                  placeholder="@ali_uz"
+                  className="flex-1 min-w-0 px-3 py-1.5 text-xs border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                />
+                <button
+                  type="button"
+                  onClick={() => addWhitelist(whitelistInput)}
+                  className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 whitespace-nowrap"
+                >
+                  Qo‘shish
+                </button>
+              </div>
+              <div className="mt-2 space-y-1">
+                {settings.whitelistedChats.length === 0 ? (
+                  <p className="text-xs text-slate-400">Hozircha bo‘sh</p>
+                ) : (
+                  settings.whitelistedChats.map((item) => (
+                    <div
+                      key={item}
+                      className="flex items-center justify-between text-xs py-1 px-2 bg-slate-50 rounded"
+                    >
+                      <span className="font-mono text-slate-700 truncate">{item}</span>
+                      <button
+                        type="button"
+                        onClick={() => removeWhitelist(item)}
+                        className="text-slate-400 hover:text-red-600 ml-2"
+                      >
+                        O‘chirish
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1.5">
+                Qora ro‘yxat (AI javob bermaydiganlar)
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={blacklistInput}
+                  onChange={(e) => setBlacklistInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      addBlacklist(blacklistInput);
+                    }
+                  }}
+                  placeholder="@boss yoki ID"
+                  className="flex-1 min-w-0 px-3 py-1.5 text-xs border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+                />
+                <button
+                  type="button"
+                  onClick={() => addBlacklist(blacklistInput)}
+                  className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 whitespace-nowrap"
+                >
+                  Qo‘shish
+                </button>
+              </div>
+              <div className="mt-2 space-y-1">
+                {settings.blacklistedChats.length === 0 ? (
+                  <p className="text-xs text-slate-400">Hozircha bo‘sh</p>
+                ) : (
+                  settings.blacklistedChats.map((item) => (
+                    <div
+                      key={item}
+                      className="flex items-center justify-between text-xs py-1 px-2 bg-slate-50 rounded"
+                    >
+                      <span className="font-mono text-slate-700 truncate">{item}</span>
+                      <button
+                        type="button"
+                        onClick={() => removeBlacklist(item)}
+                        className="text-slate-400 hover:text-red-600 ml-2"
+                      >
+                        O‘chirish
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* Connected Dialogs & Quick Manual Send */}
+      {state.userbotStatus === 'connected' && (
+        <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">
+                Akkauntingizdagi so‘nggi chatlar
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Chatlarni oq/qora ro‘yxatga qo‘shing yoki to‘g‘ridan-to‘g‘ri xabar yuboring
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadDialogs()}
+              disabled={dialogsLoading}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 rounded-lg hover:bg-slate-200 transition-colors whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${dialogsLoading ? 'animate-spin' : ''}`} />
+              Yangilash
+            </button>
+          </div>
+
+          {quickChatId && (
+            <form
+              onSubmit={handleQuickSend}
+              className="px-6 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center gap-3"
+            >
+              <span className="text-xs font-medium text-slate-700 font-mono">
+                Chat: {quickChatId}
+              </span>
+              <input
+                type="text"
+                value={quickMessage}
+                onChange={(e) => setQuickMessage(e.target.value)}
+                placeholder="Akkauntingiz nomidan yuboriladigan xabar..."
+                className="flex-1 min-w-[200px] px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-blue-600"
+              />
+              <button
+                type="submit"
+                disabled={sendingQuick}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 whitespace-nowrap"
+              >
+                <Send className="w-3.5 h-3.5" />
+                Yuborish
+              </button>
+              <button
+                type="button"
+                onClick={() => setQuickChatId('')}
+                className="text-xs text-slate-500 hover:text-slate-800"
+              >
+                Yopish
+              </button>
+            </form>
+          )}
+
+          {dialogs.length === 0 ? (
+            <div className="p-8 text-center text-xs text-slate-500">
+              {dialogsLoading ? 'Chatlar yuklanmoqda...' : 'Chatlar topilmadi.'}
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 text-xs font-medium text-slate-500">
+                    <th className="py-3 px-6">Chat nomi</th>
+                    <th className="py-3 px-4">Turi</th>
+                    <th className="py-3 px-4">Oxirgi xabar</th>
+                    <th className="py-3 px-6 text-right">Boshqaruv</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 text-xs">
+                  {dialogs.map((d) => (
+                    <tr key={d.id} className="hover:bg-slate-50">
+                      <td className="py-3 px-6">
+                        <div className="font-medium text-slate-900">{d.title}</div>
+                        <div className="text-slate-500 font-mono tabular-nums">
+                          {d.username ? `@${d.username} · ` : ''}
+                          {d.id}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 text-slate-600">
+                        {d.type === 'private' ? 'Shaxsiy' : d.type === 'group' ? 'Guruh' : 'Kanal'}
+                      </td>
+                      <td className="py-3 px-4 text-slate-600 max-w-xs truncate">
+                        {d.lastMessage || '—'}
+                      </td>
+                      <td className="py-3 px-6 text-right whitespace-nowrap space-x-2">
+                        <button
+                          type="button"
+                          onClick={() => addWhitelist(d.username ? `@${d.username}` : d.id)}
+                          className="text-blue-600 hover:text-blue-800 font-medium"
+                        >
+                          + Ruxsat
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => addBlacklist(d.username ? `@${d.username}` : d.id)}
+                          className="text-slate-600 hover:text-red-700 font-medium"
+                        >
+                          Bloklash
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setQuickChatId(d.id)}
+                          className="text-slate-800 hover:text-blue-600 font-medium"
+                        >
+                          Yozish
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  );
+};

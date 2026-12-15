@@ -1,0 +1,6 @@
+{
+  "name": "TeleTwin AI — Telegram Boshqaruv Markazi",
+  "description": "Shaxsiy Telegram akkaunti va guruhlarni AI yordamida xuddi o'zingizdek boshqaruvchi avtomatik tizim.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
